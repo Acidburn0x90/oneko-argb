@@ -1,0 +1,183 @@
+--- pristine/oneko.c	1999-06-15 13:54:44.000000000 -0400
++++ src/oneko.c	2026-11-09 11:26:49.646142790 -0500
+@@ -31,6 +31,18 @@
+ XColor	theForegroundColor;		/* 色 (フォアグラウンド) */
+ XColor	theBackgroundColor;		/* 色 (バックグラウンド) */
+ 
++/*
++ *	32 bit ARGB visual support.  The sprite is then transparent by
++ *	per pixel alpha instead of relying on the X11 SHAPE mask, which
++ *	some compositors (e.g. Hyprland) ignore for override-redirect
++ *	windows, leaving an opaque rectangle around the sprite.
++ */
++Visual	*theVisual = NULL;		/* ARGB visual, NULL if unavailable */
++Colormap theArgbColormap;		/* colormap belonging to theVisual */
++int	UseAlpha = False;		/* true when drawing with alpha */
++unsigned long	theForegroundPixel;		/* foreground, with alpha when UseAlpha */
++unsigned long	theBackgroundPixel = 0;		/* transparent when UseAlpha */
++
+ int Synchronous = False;
+ /* Types of animals */
+ #define BITMAPTYPES 6
+@@ -279,8 +291,8 @@
+     XGCValues		theGCValues;
+ 
+     theGCValues.function = GXcopy;
+-    theGCValues.foreground = theForegroundColor.pixel;
+-    theGCValues.background = theBackgroundColor.pixel;
++    theGCValues.foreground = theForegroundPixel;
++    theGCValues.background = theBackgroundPixel;
+     theGCValues.fill_style = FillTiled;
+     theGCValues.ts_x_origin = 0;
+     theGCValues.ts_y_origin = 0;
+@@ -289,13 +301,60 @@
+ 	 BitmapGCDataTablePtr->GCCreatePtr != NULL;
+ 	 BitmapGCDataTablePtr++) {
+ 
+-	*(BitmapGCDataTablePtr->BitmapCreatePtr)
+-	    = XCreatePixmapFromBitmapData(theDisplay, theRoot,
+-		BitmapGCDataTablePtr->PixelPattern[NekoMoyou],
+-		BITMAP_WIDTH, BITMAP_HEIGHT,
+-		theForegroundColor.pixel,
+-		theBackgroundColor.pixel,
+-		DefaultDepth(theDisplay, theScreen));
++	if (UseAlpha) {
++	    /* Compose an ARGB tile: mask pixels in the opaque background
++	       colour, sprite bits in the opaque foreground colour, all
++	       other pixels fully transparent.  No SHAPE mask needed. */
++	    XImage	*theImage;
++	    GC		theTileGC;
++	    Pixmap	theTile;
++	    char	*theBits = BitmapGCDataTablePtr->PixelPattern[NekoMoyou];
++	    char	*theMask = BitmapGCDataTablePtr->MaskPattern[NekoMoyou];
++	    int		theX;
++	    int		theY;
++
++	    theTile = XCreatePixmap(theDisplay, theRoot,
++		BITMAP_WIDTH, BITMAP_HEIGHT, theDepth);
++
++	    theImage = XCreateImage(theDisplay, theVisual, theDepth, ZPixmap,
++		0, NULL, BITMAP_WIDTH, BITMAP_HEIGHT, 32, 0);
++
++	    theImage->data = calloc(theImage->bytes_per_line,
++				    BITMAP_HEIGHT);
++
++	    for (theY = 0; theY < BITMAP_HEIGHT; theY++) {
++		for (theX = 0; theX < BITMAP_WIDTH; theX++) {
++		    unsigned long thePixel = 0;
++		    int	theBit;
++
++		    theBit = (theBits[theY * 4 + theX / 8] >> (theX % 8)) & 1;
++		    if (theBit) {
++			thePixel = theForegroundPixel;
++		    }
++		    else if ((theMask[theY * 4 + theX / 8] >> (theX % 8)) & 1) {
++			thePixel = theBackgroundPixel;
++		    }
++		    XPutPixel(theImage, theX, theY, thePixel);
++		}
++	    }
++
++	    theTileGC = XCreateGC(theDisplay, theTile, 0, NULL);
++	    XPutImage(theDisplay, theTile, theTileGC, theImage,
++		0, 0, 0, 0, BITMAP_WIDTH, BITMAP_HEIGHT);
++	    XFreeGC(theDisplay, theTileGC);
++	    XDestroyImage(theImage);
++
++	    *(BitmapGCDataTablePtr->BitmapCreatePtr) = theTile;
++	}
++	else {
++	    *(BitmapGCDataTablePtr->BitmapCreatePtr)
++		= XCreatePixmapFromBitmapData(theDisplay, theRoot,
++		    BitmapGCDataTablePtr->PixelPattern[NekoMoyou],
++		    BITMAP_WIDTH, BITMAP_HEIGHT,
++		    theForegroundColor.pixel,
++		    theBackgroundColor.pixel,
++		    DefaultDepth(theDisplay, theScreen));
++	}
+ 
+ 	theGCValues.tile = *(BitmapGCDataTablePtr->BitmapCreatePtr);
+ 
+@@ -468,7 +527,8 @@
+     XColor	theExactColor;
+     Colormap	theColormap;
+ 
+-    theColormap = DefaultColormap(theDisplay, theScreen);
++    theColormap = UseAlpha ? theArgbColormap
++			   : DefaultColormap(theDisplay, theScreen);
+ 
+     if (theDepth == 1) {
+ 	Foreground = "black";
+@@ -496,6 +556,17 @@
+ 		ProgramName, Background);
+ 	exit(1);
+     }
++
++    theForegroundPixel = theForegroundColor.pixel;
++    theBackgroundPixel = theBackgroundColor.pixel;
++
++    if (UseAlpha) {
++	/* Sprite body (mask) opaque in the background colour, sprite
++	   detail (bits) opaque in the foreground colour.  Everything
++	   outside the mask stays fully transparent. */
++	theForegroundPixel |= 0xff000000;
++	theBackgroundPixel |= 0xff000000;
++    }
+ }
+ 
+ /*
+@@ -636,6 +707,26 @@
+ 	       &WindowWidth, &WindowHeight,
+ 	       &BorderWidth, &theDepth);
+ 
++  /*
++   * Prefer a 32 bit ARGB visual: the sprite then has real transparency
++   * and does not depend on the X11 SHAPE mask being honoured by the
++   * compositor.  Falls back to the default visual when unavailable.
++   */
++  {
++    XVisualInfo theVisualInfo;
++
++    if (XMatchVisualInfo(theDisplay, theScreen, 32, TrueColor,
++			 &theVisualInfo)) {
++      theVisual = theVisualInfo.visual;
++      theDepth = theVisualInfo.depth;
++      theArgbColormap = XCreateColormap(theDisplay, theRoot, theVisual,
++					AllocNone);
++      UseAlpha = True;
++      /* every frame repaints the whole window, so no stale pixels */
++      NoShape = True;
++    }
++  }
++
+   SetupColors();
+   MakeMouseCursor();
+ 
+@@ -678,7 +769,8 @@
+     }
+   }
+ 
+-  theWindowAttributes.background_pixel = theBackgroundColor.pixel;
++  theWindowAttributes.background_pixel = UseAlpha ? 0
++						 : theBackgroundColor.pixel;
+   theWindowAttributes.cursor = theCursor;
+   theWindowAttributes.override_redirect = True;
+ 
+@@ -689,9 +781,16 @@
+     CWCursor		|
+       CWOverrideRedirect;
+ 
++  if (UseAlpha) {
++    theWindowAttributes.colormap = theArgbColormap;
++    theWindowAttributes.border_pixel = 0;
++    theWindowMask |= CWColormap | CWBorderPixel;
++  }
++
+   theWindow = XCreateWindow(theDisplay, theRoot, 0, 0,
+ 			    BITMAP_WIDTH, BITMAP_HEIGHT,
+-			    0, theDepth, InputOutput, CopyFromParent,
++			    0, theDepth, InputOutput,
++			    UseAlpha ? theVisual : CopyFromParent,
+ 			    theWindowMask, &theWindowAttributes);
+ 
+   if (WindowName == NULL) WindowName = ProgramName;

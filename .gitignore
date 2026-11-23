@@ -1,0 +1,19 @@
+# build output
+/oneko
+/src/oneko
+# upstream sources (re-download with fetch.sh logic)
+/oneko_1.2.sakura.6.orig.tar.gz
+/oneko_1.2.sakura.6-16.debian.tar.xz
+/oneko-1.2.sakura.6.orig/
+/pristine/
+/debian/
+graphify-out/
+# editors / os
+*.swp
+*~
+.DS_Store
+.idea/
+.vscode/
+# caches
+__pycache__/
+*.o
